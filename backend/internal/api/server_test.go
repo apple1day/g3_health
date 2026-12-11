@@ -19,10 +19,11 @@ type fake struct{ records []store.Record }
 
 func (f *fake) Ping(context.Context) error { return nil }
 func (f *fake) Put(_ context.Context, s snapshot.Snapshot) (time.Time, error) {
-	if len(f.records) > 0 {
-		last := f.records[len(f.records)-1]
-		if s.GeneratedAt.Before(last.Snapshot.GeneratedAt) {
-			return time.Time{}, store.ErrConflict
+	var newest *store.Record
+	for i := range f.records {
+		last := &f.records[i]
+		if last.Snapshot.Day != s.Day || last.Snapshot.TimeZone != s.TimeZone {
+			continue
 		}
 		if s.GeneratedAt.Equal(last.Snapshot.GeneratedAt) {
 			a, _ := json.Marshal(s)
@@ -32,6 +33,12 @@ func (f *fake) Put(_ context.Context, s snapshot.Snapshot) (time.Time, error) {
 			}
 			return last.ReceivedAt, nil
 		}
+		if newest == nil || last.Snapshot.GeneratedAt.After(newest.Snapshot.GeneratedAt) {
+			newest = last
+		}
+	}
+	if newest != nil && s.GeneratedAt.Before(newest.Snapshot.GeneratedAt) {
+		return time.Time{}, store.ErrConflict
 	}
 	r := store.Record{ID: int64(len(f.records) + 1), Snapshot: s, ReceivedAt: time.Now().UTC()}
 	f.records = append(f.records, r)
@@ -41,13 +48,34 @@ func (f *fake) Latest(context.Context) (store.Record, error) {
 	if len(f.records) == 0 {
 		return store.Record{}, store.ErrNotFound
 	}
-	return f.records[len(f.records)-1], nil
+	latest := f.records[0]
+	for _, r := range f.records[1:] {
+		if r.Snapshot.Day > latest.Snapshot.Day || r.Snapshot.Day == latest.Snapshot.Day && !r.Snapshot.GeneratedAt.Before(latest.Snapshot.GeneratedAt) {
+			latest = r
+		}
+	}
+	return latest, nil
+}
+func (f *fake) Snapshot(_ context.Context, day, zone string, generatedAt *time.Time) (store.Record, error) {
+	var found *store.Record
+	for i := range f.records {
+		r := &f.records[i]
+		if r.Snapshot.Day == day && r.Snapshot.TimeZone == zone && (generatedAt == nil || generatedAt.Equal(r.Snapshot.GeneratedAt)) {
+			if found == nil || r.Snapshot.GeneratedAt.After(found.Snapshot.GeneratedAt) {
+				found = r
+			}
+		}
+	}
+	if found == nil {
+		return store.Record{}, store.ErrNotFound
+	}
+	return *found, nil
 }
 func (f *fake) DeleteAll(context.Context) error { f.records = nil; return nil }
 func (f *fake) Overview(context.Context) (store.Overview, error) {
 	o := store.Overview{Count: int64(len(f.records))}
 	if len(f.records) > 0 {
-		v := f.records[len(f.records)-1]
+		v, _ := f.Latest(context.Background())
 		o.Latest = &v
 	}
 	return o, nil
@@ -156,7 +184,8 @@ func TestBodyValidationAndLimitsWithoutAuth(t *testing.T) {
 }
 func TestDemoUnknownFieldsAndStaleSnapshotsRejected(t *testing.T) {
 	r := New(config.Default(), &fake{})
-	now := time.Now().Add(-time.Minute)
+	// Both revisions must belong to the same bucket, including around midnight.
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(-12 * time.Hour)
 	raw := string(testutil.Raw(now))
 	for _, bad := range []string{strings.Replace(raw, `"healthkit"`, `"demo"`, 1), strings.Replace(raw, `"schemaVersion":1`, `"token":"do-not-store","schemaVersion":1`, 1)} {
 		w := call(r, "PUT", "/v1/snapshot", "", []byte(bad))

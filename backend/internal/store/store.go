@@ -8,7 +8,7 @@ import (
 )
 
 var ErrNotFound = errors.New("snapshot not found")
-var ErrConflict = errors.New("equal or newer snapshot exists")
+var ErrConflict = errors.New("a conflicting or newer revision exists for this day and time zone")
 
 type Record struct {
 	ID         int64             `json:"id"`
@@ -36,6 +36,7 @@ type Repository interface {
 	Ping(context.Context) error
 	Put(context.Context, snapshot.Snapshot) (time.Time, error)
 	Latest(context.Context) (Record, error)
+	Snapshot(context.Context, string, string, *time.Time) (Record, error)
 	DeleteAll(context.Context) error
 	Overview(context.Context) (Overview, error)
 	List(context.Context, Filter) (Page, error)

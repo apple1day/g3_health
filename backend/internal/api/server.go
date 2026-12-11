@@ -19,6 +19,7 @@ import (
 )
 
 const MaxBody = 128 * 1024
+const SnapshotProtocolVersion = 2
 
 type Server struct {
 	cfg  config.Config
@@ -58,7 +59,7 @@ func New(c config.Config, repo store.Repository) *gin.Engine {
 			fail(c, 503, "Storage is temporarily unavailable.")
 			return
 		}
-		c.JSON(200, gin.H{"status": "ok", "apiVersion": 1})
+		c.JSON(200, gin.H{"status": "ok", "apiVersion": 1, "snapshotProtocolVersion": SnapshotProtocolVersion})
 	})
 	r.PUT("/v1/snapshot", s.put)
 	r.GET("/v1/snapshot", s.latest)
@@ -240,19 +241,38 @@ func (s *Server) put(c *gin.Context) {
 	}
 	received, e := s.repo.Put(c.Request.Context(), v)
 	if errors.Is(e, store.ErrConflict) {
-		fail(c, 409, "An equal or newer snapshot is already stored. Refresh on the phone before retrying.")
+		c.AbortWithStatusJSON(409, gin.H{
+			"code":                    "snapshot_revision_conflict",
+			"snapshotProtocolVersion": SnapshotProtocolVersion,
+			"detail":                  "A conflicting or newer revision exists for this day and time zone. Read back the exact revision or query this day again before retrying.",
+		})
 		return
 	}
 	if e != nil {
 		fail(c, 503, "Storage is temporarily unavailable.")
 		return
 	}
-	c.JSON(200, gin.H{"receivedAt": received})
+	c.JSON(200, gin.H{
+		"receivedAt": received, "snapshotProtocolVersion": SnapshotProtocolVersion,
+		"day": v.Day, "timeZone": v.TimeZone, "generatedAt": v.GeneratedAt,
+	})
 }
 func (s *Server) latest(c *gin.Context) {
-	v, e := s.repo.Latest(c.Request.Context())
+	var v store.Record
+	var e error
+	if c.Request.URL.RawQuery == "" {
+		v, e = s.repo.Latest(c.Request.Context())
+	} else {
+		var lookup snapshotLookup
+		lookup, e = parseSnapshotLookup(c.Request.URL.RawQuery)
+		if e != nil {
+			fail(c, 400, "Snapshot lookup requires one valid day and timeZone, with an optional generatedAt revision.")
+			return
+		}
+		v, e = s.repo.Snapshot(c.Request.Context(), lookup.day, lookup.zone, lookup.generatedAt)
+	}
 	if errors.Is(e, store.ErrNotFound) {
-		fail(c, 404, "No health snapshot has been uploaded yet.")
+		fail(c, 404, "No matching health snapshot has been uploaded.")
 		return
 	}
 	if e != nil {
@@ -260,6 +280,38 @@ func (s *Server) latest(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"snapshot": v.Snapshot, "receivedAt": v.ReceivedAt})
+}
+
+type snapshotLookup struct {
+	day, zone   string
+	generatedAt *time.Time
+}
+
+func parseSnapshotLookup(raw string) (snapshotLookup, error) {
+	var result snapshotLookup
+	query, e := url.ParseQuery(raw)
+	if e != nil {
+		return result, e
+	}
+	invalid := errors.New("invalid snapshot lookup")
+	for key, values := range query {
+		if key != "day" && key != "timeZone" && key != "generatedAt" || len(values) != 1 || values[0] == "" {
+			return result, invalid
+		}
+	}
+	result.day, result.zone = query.Get("day"), query.Get("timeZone")
+	if !snapshot.ValidDay(result.day) || !snapshot.ValidTimeZone(result.zone) {
+		return result, invalid
+	}
+	if value := query.Get("generatedAt"); value != "" {
+		stamp, e := time.Parse(time.RFC3339Nano, value)
+		if e != nil || stamp.Year() < 2000 || stamp.Year() > 2200 {
+			return result, invalid
+		}
+		stamp = stamp.UTC()
+		result.generatedAt = &stamp
+	}
+	return result, nil
 }
 func parseFilter(c *gin.Context, daily bool) (store.Filter, error) {
 	f := store.Filter{From: c.Query("from"), To: c.Query("to"), Page: 1, PageSize: 20}

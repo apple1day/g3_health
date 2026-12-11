@@ -10,7 +10,8 @@ export interface Snapshot {
     activeEnergyKcal: NullableNumber; exerciseMinutes: NullableNumber; standHours: NullableNumber;
     activeEnergyGoalKcal: NullableNumber; exerciseGoalMinutes: NullableNumber; standGoalHours: NullableNumber;
     moveMode: 'energy' | 'time' | 'unknown'; moveMinutes: NullableNumber; moveGoalMinutes: NullableNumber; };
-  heartRate: { status: SectionStatus; bpm: NullableNumber; measuredAt: string | null; };
+  heartRate: { status: SectionStatus; bpm: NullableNumber; measuredAt: string | null;
+    averageBpm?: NullableNumber; minimumBpm?: NullableNumber; maximumBpm?: NullableNumber; };
   workout: { status: SectionStatus; kind: string | null; startedAt: string | null; endedAt: string | null;
     durationSeconds: NullableNumber; distanceMeters: NullableNumber; activeEnergyKcal: NullableNumber; };
   warnings: string[];
@@ -54,10 +55,10 @@ const sectionStatus = (value: unknown) => enumeration(value, ['ok', 'empty', 'er
 export function parseSnapshot(input: unknown): Snapshot {
   const obj = object(input); if (obj.schemaVersion !== 1 || obj.sourcePolicy !== 'healthKit') return fail();
   const sleep = object(obj.sleep), a = object(obj.activity), hr = object(obj.heartRate), w = object(obj.workout);
-  const zone = text(obj.timeZone, 100); if (!zone) return fail();
+  const zone = text(obj.timeZone, 80); if (!zone || zone === 'Local') return fail();
   try { new Intl.DateTimeFormat('en', { timeZone: zone }); } catch { return fail(); }
   const day = text(obj.day, 10);
-  if (!day || !validDay(day)) return fail();
+  if (!day || !validDay(day) || day < '2000-01-01' || day > '2200-12-31') return fail();
   if (!Array.isArray(obj.warnings) || obj.warnings.length > 30) return fail();
   const result: Snapshot = {
     schemaVersion: 1, sourcePolicy: 'healthKit', dataMode: enumeration(obj.dataMode, ['healthkit','demo'] as const),
@@ -69,15 +70,25 @@ export function parseSnapshot(input: unknown): Snapshot {
       activeEnergyKcal: number(a.activeEnergyKcal), exerciseMinutes: number(a.exerciseMinutes), standHours: number(a.standHours),
       activeEnergyGoalKcal: number(a.activeEnergyGoalKcal), exerciseGoalMinutes: number(a.exerciseGoalMinutes), standGoalHours: number(a.standGoalHours),
       moveMode: enumeration(a.moveMode, ['energy','time','unknown'] as const), moveMinutes: number(a.moveMinutes), moveGoalMinutes: number(a.moveGoalMinutes) },
-    heartRate: { status: sectionStatus(hr.status), bpm: number(hr.bpm), measuredAt: date(hr.measuredAt) },
+    heartRate: { status: sectionStatus(hr.status), bpm: number(hr.bpm), measuredAt: date(hr.measuredAt),
+      averageBpm: number(hr.averageBpm), minimumBpm: number(hr.minimumBpm), maximumBpm: number(hr.maximumBpm) },
     workout: { status: sectionStatus(w.status), kind: text(w.kind, 160), startedAt: date(w.startedAt), endedAt: date(w.endedAt),
       durationSeconds: number(w.durationSeconds), distanceMeters: number(w.distanceMeters), activeEnergyKcal: number(w.activeEnergyKcal) },
     warnings: obj.warnings.map(item => text(item, 600) ?? fail()),
   };
   const parts=new Intl.DateTimeFormat('en-CA',{timeZone:result.timeZone,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(result.generatedAt));
   const datePart=(type:string)=>parts.find(part=>part.type===type)?.value;
-  if (`${datePart('year')}-${datePart('month')}-${datePart('day')}`!==result.day) return fail();
+  // A historical bucket can be rebuilt later. generatedAt is the query time,
+  // while day/timeZone identify the date whose daily values are displayed.
+  if (result.day > `${datePart('year')}-${datePart('month')}-${datePart('day')}`) return fail();
+  const generatedYear = Number(result.generatedAt.slice(0, 4));
+  if (generatedYear < 2000 || generatedYear > 2200) return fail();
   if (result.heartRate.bpm !== null && (result.heartRate.bpm <= 0 || !result.heartRate.measuredAt)) return fail();
+  const { averageBpm, minimumBpm, maximumBpm } = result.heartRate;
+  if ([averageBpm, minimumBpm, maximumBpm].some(value => value != null && value <= 0)) return fail();
+  if ((minimumBpm != null && averageBpm != null && minimumBpm > averageBpm) ||
+      (averageBpm != null && maximumBpm != null && averageBpm > maximumBpm) ||
+      (minimumBpm != null && maximumBpm != null && minimumBpm > maximumBpm)) return fail();
   for (const section of [result.sleep, result.workout]) {
     if (section.startedAt && section.endedAt && Date.parse(section.endedAt) < Date.parse(section.startedAt)) return fail();
   }

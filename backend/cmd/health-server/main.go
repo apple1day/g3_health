@@ -69,6 +69,9 @@ func run() error {
 		return err
 	}
 	defer repo.DB.Close()
+	if err = repo.CheckSnapshotSchema(context.Background()); err != nil {
+		return errors.New("每日摘要协议尚未迁移，请停止旧服务并运行 bash setup-backend.sh 后再启动")
+	}
 	if _, err = repo.Overview(context.Background()); err != nil {
 		return errors.New("数据库表尚未初始化或不可读，请运行 bash setup-backend.sh")
 	}
