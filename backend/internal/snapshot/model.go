@@ -45,6 +45,10 @@ type HeartRate struct {
 	Status     string     `json:"status"`
 	BPM        *float64   `json:"bpm"`
 	MeasuredAt *time.Time `json:"measuredAt"`
+	// Omit absent extension fields so old snapshots retain their canonical digest.
+	AverageBPM *float64 `json:"averageBpm,omitempty"`
+	MinimumBPM *float64 `json:"minimumBpm,omitempty"`
+	MaximumBPM *float64 `json:"maximumBpm,omitempty"`
 }
 type Workout struct {
 	Status           string     `json:"status"`
@@ -115,15 +119,13 @@ func (s Snapshot) Validate(now time.Time) error {
 	if s.SchemaVersion != 1 || s.DataMode != "healthkit" || s.SourcePolicy != "healthKit" || s.GeneratedAt.IsZero() || s.GeneratedAt.Year() < 2000 || s.GeneratedAt.Year() > 2200 || s.GeneratedAt.After(now.Add(5*time.Minute)) {
 		return ErrInvalid
 	}
-	if len(s.TimeZone) == 0 || len(s.TimeZone) > 80 || s.TimeZone == "Local" || strings.Contains(s.TimeZone, "\\") {
-		return ErrInvalid
-	}
-	zone, err := time.LoadLocation(s.TimeZone)
+	zone, err := loadTimeZone(s.TimeZone)
 	if err != nil {
 		return ErrInvalid
 	}
-	day, err := time.Parse("2006-01-02", s.Day)
-	if err != nil || day.Format("2006-01-02") != s.Day || s.GeneratedAt.In(zone).Format("2006-01-02") != s.Day {
+	// generatedAt is the query/revision time. A past day may be rebuilt now;
+	// legacy clients using that day's end still satisfy this ordering.
+	if !ValidDay(s.Day) || s.Day > s.GeneratedAt.In(zone).Format("2006-01-02") {
 		return ErrInvalid
 	}
 	if s.Sleep == nil || s.Activity == nil || s.HeartRate == nil || s.Workout == nil || s.Warnings == nil || len(s.Warnings) > 24 {
@@ -146,6 +148,16 @@ func (s Snapshot) Validate(now time.Time) error {
 	if s.HeartRate.BPM != nil && (*s.HeartRate.BPM <= 0 || s.HeartRate.MeasuredAt == nil) {
 		return ErrInvalid
 	}
+	for _, v := range []*float64{s.HeartRate.AverageBPM, s.HeartRate.MinimumBPM, s.HeartRate.MaximumBPM} {
+		if v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v <= 0) {
+			return ErrInvalid
+		}
+	}
+	if !ordered(s.HeartRate.MinimumBPM, s.HeartRate.AverageBPM) ||
+		!ordered(s.HeartRate.AverageBPM, s.HeartRate.MaximumBPM) ||
+		!ordered(s.HeartRate.MinimumBPM, s.HeartRate.MaximumBPM) {
+		return ErrInvalid
+	}
 	if !interval(s.Sleep.StartedAt, s.Sleep.EndedAt) || !interval(s.Workout.StartedAt, s.Workout.EndedAt) {
 		return ErrInvalid
 	}
@@ -161,6 +173,27 @@ func (s Snapshot) Validate(now time.Time) error {
 	}
 	return nil
 }
+
+// ValidDay validates a bucket identifier, independently of any request clock.
+func ValidDay(day string) bool {
+	d, err := time.Parse("2006-01-02", day)
+	return err == nil && d.Format("2006-01-02") == day && d.Year() >= 2000 && d.Year() <= 2200
+}
+
+// ValidTimeZone accepts explicit IANA/UTC names, never the server's Local zone.
+func ValidTimeZone(name string) bool {
+	_, err := loadTimeZone(name)
+	return err == nil
+}
+
+func loadTimeZone(name string) (*time.Location, error) {
+	if len(name) == 0 || len(name) > 80 || name == "Local" || strings.Contains(name, "\\") {
+		return nil, ErrInvalid
+	}
+	return time.LoadLocation(name)
+}
+
+func ordered(a, b *float64) bool    { return a == nil || b == nil || *a <= *b }
 func interval(a, b *time.Time) bool { return a == nil || b == nil || !b.Before(*a) }
 
 // encoding/json otherwise silently accepts duplicate object keys. Bound depth too.

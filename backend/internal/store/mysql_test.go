@@ -67,11 +67,18 @@ func TestMySQLHistoryRetryDailyAndDelete(t *testing.T) {
 		t.Fatal("retry was not idempotent", e)
 	}
 	b := value(t, base.Add(time.Hour))
-	s.Put(ctx, b)
+	if _, e = s.Put(ctx, b); e != nil {
+		t.Fatal(e)
+	}
 	c := value(t, base.Add(24*time.Hour))
-	s.Put(ctx, c)
-	if _, e = s.Put(ctx, a); e != ErrConflict {
-		t.Fatal("stale upload accepted")
+	if _, e = s.Put(ctx, c); e != nil {
+		t.Fatal(e)
+	}
+	if again, e = s.Put(ctx, a); e != nil || !again.Equal(receipt) {
+		t.Fatal("an already stored historical revision did not retain its acknowledgement", e)
+	}
+	if _, e = s.Put(ctx, value(t, base.Add(30*time.Minute))); e != ErrConflict {
+		t.Fatal("an unrecorded stale revision was accepted", e)
 	}
 	changed := c
 	x := 999.0
